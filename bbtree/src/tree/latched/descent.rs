@@ -38,15 +38,13 @@
 use core::borrow::Borrow;
 use core::cmp::Ordering as KeyOrdering;
 use core::mem::MaybeUninit;
-use core::sync::atomic::Ordering;
 
-use super::super::interleaving::Interleaving;
 use super::super::node::Node;
 use super::super::node::inline_keys::SearchKey;
 use super::super::node::internal::Internal;
 use super::super::node::latch::{Latched, NodeLatch, Version};
 use super::super::node::leaf::Leaf;
-use super::super::node::optimistic::Routed;
+use super::super::node::optimistic::{LatchedSeparator, Routed, SeparatorRead};
 use super::super::node_stack::{MAX_DEPTH, NodeStackMut};
 use super::super::root::Tree;
 use super::LatchedTree;
@@ -399,6 +397,21 @@ impl<K, V, S: InlineKeyStrategy<K>> LatchedTree<K, V, S> {
         K: Borrow<Q>,
         Q: Ord + ?Sized,
     {
+        self.descend_with::<Q, M, LatchedSeparator, P>(key, path)
+    }
+
+    /// [`Self::descend`] reading tied internal separators under `R`
+    /// ([`LatchedSeparator`] for any `K`, or [`CopiedSeparator`] for `K: Copy`).
+    #[inline(always)]
+    pub(super) fn descend_with<Q, M: LatchMode, R: SeparatorRead<K>, P: DescentPath<K, V, S>>(
+        &self,
+        key: &SearchKey<'_, K, Latched<S>, Q>,
+        path: &mut P,
+    ) -> Descent<K, V, S, M>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
         'restart: loop {
             path.clear();
             let root_page = self.root_page().expect("a tree to descend");
@@ -438,7 +451,7 @@ impl<K, V, S: InlineKeyStrategy<K>> LatchedTree<K, V, S> {
             };
             let mut at_separator = false;
             loop {
-                let Some(routed) = node.route_racing(key, version) else {
+                let Some(routed) = node.route_racing_with::<Q, R>(key, version) else {
                     continue 'restart;
                 };
                 let child = node.racing_child(routed.edge);
@@ -514,8 +527,7 @@ impl<K, V, S: InlineKeyStrategy<K>> LatchedTree<K, V, S> {
     #[inline(always)]
     pub(super) fn root_version(&self, root: Internal<K, V, Latched<S>>) -> Option<Version> {
         let version = root.latch().read_version();
-        Interleaving::switch_point();
-        (self.root.load(Ordering::Acquire) == root.node_ptr().tagged().as_ptr()).then_some(version)
+        self.is_root_internal(root).then_some(version)
     }
 
     /// Whether `leaf`, latched, has `key` as its head's key.

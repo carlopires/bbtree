@@ -13,6 +13,7 @@ use std::vec::Vec;
 
 use super::{BBTreeMap, RangeCloned};
 use crate::allocator::{Global, InsertError};
+use crate::inline_key::{InlineKey, InlineWord};
 use crate::strategy::Configured;
 use crate::strategy::{Auto, InlineKeyStrategy, WithInlineKey};
 use crate::tree::node::latch::Latched;
@@ -1081,6 +1082,202 @@ fn copied_firsts_hold_while_others_change_the_map() {
                         }
                         None => assert!(first_even >= steady * 2, "nothing from {start}"),
                     }
+                }
+            });
+        }
+    });
+}
+
+/// A `Copy` key using `WithInlineKey` (so `orders_by_own_bytes` is `false`),
+/// modeling `(group, Reverse(version))` MVCC keys whose versions share an
+/// 8-byte prefix and tie on internal node inline keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct VersionedKey([u8; 16]);
+
+impl VersionedKey {
+    fn new(group: u64, version: u64) -> Self {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&group.to_be_bytes());
+        bytes[8..].copy_from_slice(&(!version).to_be_bytes());
+        Self(bytes)
+    }
+
+    fn group(self) -> u64 {
+        u64::from_be_bytes(self.0[..8].try_into().unwrap())
+    }
+
+    fn version(self) -> u64 {
+        !u64::from_be_bytes(self.0[8..].try_into().unwrap())
+    }
+}
+
+impl InlineKey for VersionedKey {
+    const HAS_CMP_FROM: bool = true;
+
+    fn inline_key_at(&self, offset: usize) -> InlineWord {
+        self.0.inline_key_at(offset)
+    }
+
+    fn cmp_from(&self, other: &Self, equal_len: usize) -> core::cmp::Ordering {
+        self.0.as_slice().cmp_from(other.0.as_slice(), equal_len)
+    }
+}
+
+/// Copied firsts across leaf separators with a `Copy + WithInlineKey` type
+/// (exercising `CopiedSeparator`, optimistic next-leaf step, rightmost `None`,
+/// and leftmost shared-prefix bypass) match std on both a multi-level tree and
+/// a root-leaf tree.
+#[test]
+fn copied_firsts_cross_leaf_separators_with_custom_inline_key() {
+    type Strategy = Configured<WithInlineKey, SmallInternalPages>;
+    let map = BBTreeMap::<VersionedKey, u64, Strategy>::with_strategy(Configured::new());
+    let mut std_map = BTreeMap::new();
+    // Shared leading byte `0x40` so bounds starting with `0x3F` fall strictly
+    // before the shared prefix and bounds starting with `0x41` fall after.
+    let base_group = 0x4000_0000_0000_0000_u64;
+    let groups = if cfg!(miri) { 30_u64 } else { 80_u64 };
+    let versions: &[u64] = if cfg!(miri) {
+        &[10, 50, 90]
+    } else {
+        &[10, 30, 50, 70, 90]
+    };
+    for g in 0..groups {
+        for &v in versions {
+            let k = VersionedKey::new(base_group + g, v);
+            let val = (g << 16) | v;
+            map.insert(k, val).unwrap();
+            std_map.insert(k, val);
+        }
+    }
+    let first_in = |range: (Bound<VersionedKey>, Bound<VersionedKey>)| {
+        std_map.range(range).next().map(|(&k, &v)| (k, v))
+    };
+
+    // Probe right before, at, and right after every stored key (which covers
+    // every leaf separator in the multi-level tree): a higher snapshot version
+    // sorts strictly before the stored separator, routing to the left leaf and
+    // crossing into the next leaf's head unlatched.
+    for &stored in std_map.keys() {
+        let before = VersionedKey::new(stored.group(), stored.version() + 1);
+        let far_before = VersionedKey::new(stored.group(), u64::MAX);
+        let after = VersionedKey::new(stored.group(), stored.version() - 1);
+        let group_end = VersionedKey::new(stored.group(), 0);
+        let starts: &[VersionedKey] = if cfg!(miri) {
+            &[before, stored]
+        } else {
+            &[far_before, before, stored, after]
+        };
+        for &start_key in starts {
+            for range in [
+                (Bound::Included(start_key), Bound::Unbounded),
+                (Bound::Excluded(start_key), Bound::Unbounded),
+                (Bound::Included(start_key), Bound::Included(group_end)),
+            ] {
+                assert_eq!(map.first_copied(range), first_in(range), "{range:?}");
+            }
+            if !cfg!(miri) && start_key <= stored {
+                for range in [
+                    (Bound::Included(start_key), Bound::Included(stored)),
+                    (Bound::Included(start_key), Bound::Excluded(stored)),
+                ] {
+                    assert_eq!(map.first_copied(range), first_in(range), "{range:?}");
+                }
+            }
+        }
+    }
+
+    // Past the rightmost key (inside and outside shared prefix).
+    let max_stored = *std_map.keys().next_back().unwrap();
+    let past_rightmost_same_prefix = VersionedKey::new(base_group + 1_000, 1);
+    let past_rightmost_outside_prefix = VersionedKey::new(0x5000_0000_0000_0000, 1);
+    for start in [
+        Bound::Excluded(max_stored),
+        Bound::Included(past_rightmost_same_prefix),
+        Bound::Included(past_rightmost_outside_prefix),
+    ] {
+        assert_eq!(map.first_copied((start, Bound::Unbounded)), None);
+    }
+
+    // Strictly before the shared prefix: hits `first_in_leftmost_leaf` on a
+    // multi-level tree.
+    let before_shared = VersionedKey::new(0x3000_0000_0000_0000, 1);
+    let first_entry = std_map.iter().next().map(|(&k, &v)| (k, v));
+    assert_eq!(map.first_copied(before_shared..), first_entry);
+    assert_eq!(
+        map.first_copied((
+            Bound::Included(before_shared),
+            Bound::Excluded(first_entry.unwrap().0)
+        )),
+        None
+    );
+
+    // Root-leaf tree: before shared prefix, inside, and past rightmost.
+    let small = BBTreeMap::<VersionedKey, u64, WithInlineKey>::with_strategy(WithInlineKey);
+    let k1 = VersionedKey::new(base_group + 1, 50);
+    let k2 = VersionedKey::new(base_group + 2, 50);
+    small.insert(k1, 1).unwrap();
+    small.insert(k2, 2).unwrap();
+    assert_eq!(small.first_copied(before_shared..), Some((k1, 1)));
+    assert_eq!(
+        small.first_copied(VersionedKey::new(base_group + 1, 100)..),
+        Some((k1, 1))
+    );
+    assert_eq!(
+        small.first_copied(VersionedKey::new(base_group + 3, 50)..),
+        None
+    );
+}
+
+/// Copied firsts with a `Copy + WithInlineKey` type (`CopiedSeparator` +
+/// optimistic next-leaf step) while writers insert and remove keys around
+/// leaf separators.
+#[test]
+#[cfg_attr(target_family = "wasm", ignore = "needs threads")]
+fn copied_firsts_across_separators_hold_while_others_change_the_map() {
+    let (writers, seekers, groups) = (3, 3, 2_000_u64);
+    let map = BBTreeMap::<VersionedKey, u64, WithInlineKey>::with_strategy(WithInlineKey);
+    // Version 10 for every group stays for the whole test; higher versions
+    // (which sort before version 10) come and go, exercising splits, merges,
+    // and separator replacements.
+    for g in 0..groups {
+        map.insert(VersionedKey::new(g, 10), g * 100 + 10).unwrap();
+    }
+    let barrier = Barrier::new(writers + seekers);
+    thread::scope(|scope| {
+        for writer in 0..writers {
+            let (map, barrier) = (&map, &barrier);
+            scope.spawn(move || {
+                let rng = TestRng::new(1100 + writer as u64);
+                barrier.wait();
+                for _ in 0..80_000 {
+                    let g = rng.below_u64(groups);
+                    let v = 11 + rng.below_u64(8);
+                    let k = VersionedKey::new(g, v);
+                    if rng.below(2) == 0 {
+                        map.insert(k, g * 100 + v).unwrap();
+                    } else {
+                        map.remove(&k);
+                    }
+                }
+            });
+        }
+        for seeker in 0..seekers {
+            let (map, barrier) = (&map, &barrier);
+            scope.spawn(move || {
+                let rng = TestRng::new(1200 + seeker as u64);
+                barrier.wait();
+                for _ in 0..160_000 {
+                    let g = rng.below_u64(groups);
+                    let snap = 10 + rng.below_u64(16);
+                    let start = VersionedKey::new(g, snap);
+                    let steady_key = VersionedKey::new(g, 10);
+                    let found = map.first_copied(start..=steady_key);
+                    let (key, value) = found.expect("steady version 10 must always be visible");
+                    assert!(
+                        key >= start && key <= steady_key,
+                        "{found:?} not in [{start:?}, {steady_key:?}]"
+                    );
+                    assert_eq!(value, key.group() * 100 + key.version());
                 }
             });
         }

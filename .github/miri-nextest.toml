@@ -47,6 +47,7 @@ default-filter = """
   | test(=unsync::map::tests::batch::empty_single_and_repeated_keys)
   | test(=unsync::map::tests::batch::replaced_and_stored_values_drop_once)
   | test(=map::tests::a_small_map_matches_std)
+  | test(=map::tests::copied_firsts_cross_leaf_separators_with_custom_inline_key)
   | test(=map::tests::refused_pages_fail_their_own_entries)
   | test(=tree::node::annexed_leaf::tests::annexes_follow_their_leaves_through_splits_merges_and_teardown)
   | test(=tree::node::annexed_leaf::tests::a_refused_insert_changes_nothing)

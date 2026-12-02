@@ -239,6 +239,13 @@ impl<K, V, S: InlineKeyStrategy<K>> LatchedTree<K, V, S> {
         self.root.load(Ordering::Acquire) == leaf.node_ptr().tagged().as_ptr()
     }
 
+    /// Whether `root` is the root internal node.
+    #[inline(always)]
+    fn is_root_internal(&self, root: Internal<K, V, Latched<S>>) -> bool {
+        Interleaving::switch_point();
+        self.root.load(Ordering::Acquire) == root.node_ptr().tagged().as_ptr()
+    }
+
     /// Makes the tree, unless another thread did: a root page from `alloc`,
     /// zeroed, so that its latch word is unheld and every edge a reader may
     /// read before its check is initialized; an empty leaf, which is the

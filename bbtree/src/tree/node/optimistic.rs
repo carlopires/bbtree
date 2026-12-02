@@ -30,10 +30,10 @@
 //!   once the node's version vouches for the edge it walked down. A head key
 //!   changes only while its leaf is latched exclusively, and the key a
 //!   removal takes out may be dropped, and its memory freed, right after.
-//!   Keys ordered by their own bytes alone (std integers and byte arrays) it
-//!   compares as an unlatched copy instead, once the node's version vouches
-//!   for the copy: a head changes only while the node holding its separator
-//!   is held;
+//!   Keys ordered by their own bytes alone (std integers and byte arrays),
+//!   or `Copy` keys read under [`CopiedSeparator`], it compares as an
+//!   unlatched copy instead, once the node's version vouches for the copy: a
+//!   head changes only while the node holding its separator is held;
 //! - tells ThreadSanitizer to ignore it ([`RacingReads`]). By Rust's rules,
 //!   a plain read that races with a write is undefined behavior, checked or
 //!   not, and Rust has no way yet to read bytes that a writer changes,
@@ -320,25 +320,64 @@ impl<K, V, S: InlineKeyStrategy<K>> Leaf<K, V, S> {
         }
     }
 
-    /// A copy of the head's key, read in place while writers may change it,
-    /// for keys ordered by their own bytes alone
-    /// ([`KeyInliner::orders_by_own_bytes`]). Whatever bytes the copy holds
-    /// make a key that compares by them, and a version check after tells
-    /// whether the comparison held. `None` if the leaf, as read, has no head.
+    /// The leaf's length, read in place while writers may change it, and
+    /// clamped to the capacity. It is the leaf's only if the leaf's version
+    /// is unchanged after.
     #[inline(always)]
-    fn load_racing_head_key(self) -> Option<ManuallyDrop<K>> {
+    pub(in crate::tree) fn racing_len(self) -> usize {
+        // SAFETY: the page is a leaf's, allocated while threads share the
+        // tree, its header initialized.
+        let (len, _) = unsafe { self.node_ptr().load_racing_header() };
+        len.min(Self::capacity())
+    }
+
+    /// Whether the leaf has a head, read in place while writers may change
+    /// it. Holds only if the leaf's version is unchanged after.
+    #[inline(always)]
+    pub(in crate::tree) fn racing_has_head(self) -> bool {
+        // SAFETY: the page is a leaf's, allocated while threads share the
+        // tree, its header initialized.
+        unsafe { self.node_ptr().load_racing_has_head() }
+    }
+
+    /// A copy of the head's key, read in place while writers may change it,
+    /// into [`MaybeUninit`]; `None` if the leaf, as read, has no head. The
+    /// copy may be torn, so the caller must validate the owning internal
+    /// node's version before assuming it initialized.
+    #[inline(always)]
+    fn load_racing_head_key_uninit(self) -> Option<MaybeUninit<K>> {
         let _reads = RacingReads::begin();
-        debug_assert!(KeyInliner::<K>::orders_by_own_bytes::<S>());
         let page = self.node_ptr();
         // SAFETY: the page is a leaf's, allocated while threads share the tree,
-        // in a map with inline keys (D49). Its head key slot is in the page,
-        // and initialized once the leaf has had a head. Every bit pattern is a
-        // valid key of such a type.
+        // in a map with inline keys (D49); its head key slot is in it, read as
+        // plain bytes into `MaybeUninit<K>`.
         unsafe {
             page.load_racing_has_head()
-                .then(|| ManuallyDrop::new(page.head_key_slot().read()))
+                .then(|| page.head_key_slot().cast::<MaybeUninit<K>>().read())
         }
     }
+}
+
+/// How [`Internal::route_racing_with`] reads a tied separator's head key:
+/// - [`LatchedSeparator`] latches the leaf shared unless keys order by their
+///   own bytes (sound for any `K`, including owning keys).
+/// - [`CopiedSeparator`] reads the head key into `MaybeUninit<K>` without
+///   latching, validates the owning internal node's version first, and
+///   compares the stack copy (sound for `K: Copy`, which owns nothing).
+pub(in crate::tree) trait SeparatorRead<K> {
+    const COPY_KEY: bool;
+}
+
+pub(in crate::tree) enum LatchedSeparator {}
+
+pub(in crate::tree) enum CopiedSeparator {}
+
+impl<K> SeparatorRead<K> for LatchedSeparator {
+    const COPY_KEY: bool = false;
+}
+
+impl<K: Copy> SeparatorRead<K> for CopiedSeparator {
+    const COPY_KEY: bool = true;
 }
 
 impl<K, V, S: InlineKeyStrategy<K>> Internal<K, V, S> {
@@ -361,9 +400,23 @@ impl<K, V, S: InlineKeyStrategy<K>> Internal<K, V, S> {
         K: Borrow<Q>,
         Q: Ord + ?Sized,
     {
+        self.route_racing_with::<Q, LatchedSeparator>(key, version)
+    }
+
+    /// [`Self::route_racing`] reading tied separator head keys under `R`.
+    #[inline(always)]
+    pub(in crate::tree) fn route_racing_with<Q, R: SeparatorRead<K>>(
+        self,
+        key: &SearchKey<'_, K, S, Q>,
+        version: Version,
+    ) -> Option<Routed>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
         match self.route_racing_inline(key) {
             RacingRoute::Routed(routed) => Some(routed),
-            RacingRoute::Tied(tie) => self.route_tied(tie, version, key),
+            RacingRoute::Tied(tie) => self.route_tied::<Q, R>(tie, version, key),
         }
     }
 
@@ -411,7 +464,7 @@ impl<K, V, S: InlineKeyStrategy<K>> Internal<K, V, S> {
     /// A binary search among the separators `tie` names, each key read in
     /// its leaf's head (D49).
     #[inline(never)]
-    fn route_tied<Q>(
+    fn route_tied<Q, R: SeparatorRead<K>>(
         self,
         tie: Tie,
         version: Version,
@@ -425,7 +478,7 @@ impl<K, V, S: InlineKeyStrategy<K>> Internal<K, V, S> {
         while low < high {
             let middle = low + (high - low) / 2;
             let leaf = self.racing_leftmost_leaf(middle + 1, version)?;
-            match self.cmp_separator_head(leaf, version, key, tie.target)? {
+            match self.cmp_separator_head::<Q, R>(leaf, version, key, tie.target)? {
                 Ordering::Less => high = middle,
                 Ordering::Greater => low = middle + 1,
                 Ordering::Equal => return Some(tie.routed(middle + 1, true)),
@@ -436,17 +489,18 @@ impl<K, V, S: InlineKeyStrategy<K>> Internal<K, V, S> {
 
     /// How `key` orders against the key of a separator of this node: the
     /// head key of `leaf`, the leftmost leaf right of it (D49). The head is
-    /// read with the leaf latched shared, or as a copy for keys ordered by
-    /// their own bytes. The result stands only if the node, read at
-    /// `version`, is unchanged once the head is read: the walk to the leaf
-    /// went down first edges, which only a thread holding the node changes.
-    /// `target` is the key's window the separators tie with, if it has one.
-    /// `None` if the node changed, or the leaf has no head.
+    /// read with the leaf latched shared, or as a version-validated copy for
+    /// keys ordered by their own bytes or under [`CopiedSeparator`] (`K: Copy`).
+    /// The result stands only if the node, read at `version`, is unchanged
+    /// once the head is read: the walk to the leaf went down first edges,
+    /// which only a thread holding the node changes. `target` is the key's
+    /// window the separators tie with, if it has one. `None` if the node
+    /// changed, or the leaf has no head.
     ///
     /// The caller holds no latch, so waiting for the leaf's latch waits for
     /// no thread that waits for the caller.
     #[inline(always)]
-    fn cmp_separator_head<Q>(
+    fn cmp_separator_head<Q, R: SeparatorRead<K>>(
         self,
         leaf: Leaf<K, V, S>,
         version: Version,
@@ -464,14 +518,20 @@ impl<K, V, S: InlineKeyStrategy<K>> Internal<K, V, S> {
             Some(target) => key.cmp_tied::<Self>(target, stored),
             None => key.key().cmp(stored.borrow()),
         };
-        if KeyInliner::<K>::orders_by_own_bytes::<S>() {
+        if R::COPY_KEY || KeyInliner::<K>::orders_by_own_bytes::<S>() {
             // Without the latch: the head changes only while this node is
             // held (`tree/latched/held.rs`), which its version tells.
-            let head = leaf.load_racing_head_key();
+            let head = leaf.load_racing_head_key_uninit();
             if !latch_of(self.node_ptr()).is_unchanged(version) {
                 return None;
             }
-            return head.map(|head| cmp(&head));
+            // SAFETY: `self` stayed at `version`, with no thread holding it
+            // exclusively, from before the read to after it. Every operation
+            // that alters `leaf`'s head holds `self` exclusively (`held.rs`),
+            // so `head` holds a valid initialized `K` if `Some`; `R::COPY_KEY`
+            // (`K: Copy`) or `orders_by_own_bytes` guarantees the stack copy
+            // owns nothing and stays valid for `cmp` after the version check.
+            return head.map(|head| cmp(unsafe { head.assume_init_ref() }));
         }
         let latched = SharedLatch::lock(latch_of(leaf.node_ptr()));
         let ordering = (latch_of(self.node_ptr()).is_unchanged(version) && leaf.has_head())

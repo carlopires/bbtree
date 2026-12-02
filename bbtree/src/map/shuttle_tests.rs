@@ -35,6 +35,8 @@ use shuttle::scheduler::{PctScheduler, RandomScheduler, Scheduler};
 use shuttle::{Config, Runner, thread};
 
 use super::BBTreeMap;
+use crate::inline_key::{InlineKey, InlineWord};
+use crate::strategy::WithInlineKey;
 
 /// How many schedules a test explores, from Shuttle's random scheduler and
 /// from PCT, which finds bugs that take a few preemptions at the right
@@ -770,12 +772,23 @@ fn copied_firsts_at_a_separator_race_its_removal() {
     .run(move || {
         let len = 2 * shapes.capacity;
         let mut map = plain_map_of(len);
-        let leaf = map.leaf_keys()[1].clone();
+        let leaves = map.leaf_keys();
+        let prev = *leaves[0].last().expect("first leaf is non-empty");
+        let leaf = &leaves[1];
         assert!(leaf.len() >= 3, "a second leaf of a few keys");
         let (separator, next) = (leaf[0], leaf[1]);
         thread::scope(|scope| {
             scope.spawn(|| assert!(map.remove(&separator).is_some()));
             scope.spawn(|| {
+                // Seek from just before the separator: routes to the left leaf
+                // and crosses optimistically to the next leaf's head.
+                for from in [prev + 1, separator - 1] {
+                    let found = map.first_copied(from..);
+                    assert!(
+                        found == Some((separator, separator)) || found == Some((next, next)),
+                        "{found:?} from {from}"
+                    );
+                }
                 assert_eq!(
                     map.first_copied((Bound::Excluded(separator), Bound::Unbounded)),
                     Some((next, next))
@@ -789,6 +802,133 @@ fn copied_firsts_at_a_separator_race_its_removal() {
             });
         });
         map.check_invariants(len as usize - 1);
+    });
+}
+
+/// Copied firsts from just before a separator while another thread inserts a
+/// new key between the left leaf's last key and the separator (possibly
+/// splitting the left leaf): an optimistic cross-leaf step must not return
+/// the separator after a smaller qualifying key was already committed, nor
+/// miss the separator when the bound excludes the inserted key.
+#[test]
+fn copied_firsts_before_a_separator_race_an_insert_between() {
+    let shapes = PlainShapes::probe();
+    Exploration {
+        random: 20_000,
+        pct: 20_000,
+    }
+    .run(move || {
+        let len = 2 * shapes.capacity;
+        let mut map = plain_map_of(len);
+        let leaves = map.leaf_keys();
+        let prev = *leaves[0].last().expect("first leaf is non-empty");
+        let separator = leaves[1][0];
+        let between = prev + 2;
+        assert!(between + 1 < separator, "room for bounds before and after");
+        thread::scope(|scope| {
+            scope.spawn(|| assert!(map.insert(between, between).unwrap().is_none()));
+            scope.spawn(|| {
+                let found = map.first_copied((prev + 1)..);
+                assert!(
+                    found == Some((between, between)) || found == Some((separator, separator)),
+                    "{found:?} from {}",
+                    prev + 1
+                );
+                assert_eq!(
+                    map.first_copied((between + 1)..),
+                    Some((separator, separator))
+                );
+            });
+        });
+        map.check_invariants(len as usize + 1);
+    });
+}
+
+/// A `Copy` key under `WithInlineKey` (`orders_by_own_bytes == false`) whose
+/// versions share 9+ bytes past the tree's shared prefix and therefore always
+/// tie on internal separators, exercising `CopiedSeparator` under Shuttle
+/// while the separator is removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ShuttleVersionedKey([u8; 24]);
+
+impl ShuttleVersionedKey {
+    fn new(group: u64, seq: u64) -> Self {
+        let mut bytes = [0xAAu8; 24];
+        bytes[..8].copy_from_slice(&group.to_be_bytes());
+        bytes[16..].copy_from_slice(&seq.to_be_bytes());
+        Self(bytes)
+    }
+
+    fn seq(self) -> u64 {
+        u64::from_be_bytes(self.0[16..].try_into().unwrap())
+    }
+}
+
+impl InlineKey for ShuttleVersionedKey {
+    const HAS_CMP_FROM: bool = true;
+
+    fn inline_key_at(&self, offset: usize) -> InlineWord {
+        self.0.inline_key_at(offset)
+    }
+
+    fn cmp_from(&self, other: &Self, equal_len: usize) -> core::cmp::Ordering {
+        self.0.as_slice().cmp_from(other.0.as_slice(), equal_len)
+    }
+}
+
+#[test]
+fn copied_firsts_with_inline_key_separator_race_removal() {
+    Exploration {
+        random: 20_000,
+        pct: 20_000,
+    }
+    .run(move || {
+        let mut map =
+            BBTreeMap::<ShuttleVersionedKey, u64, WithInlineKey>::with_strategy(WithInlineKey);
+        // Border keys in adjacent groups cap the shared prefix at 7 bytes so
+        // group 7's internal separator ties on bytes 7..15 (`[7, 0xAA; 7]`).
+        map.insert(ShuttleVersionedKey::new(6, 0), u64::MAX - 1)
+            .unwrap();
+        map.insert(ShuttleVersionedKey::new(8, 0), u64::MAX)
+            .unwrap();
+        let mut seq = 0u64;
+        while map.node_lengths().len() < 2 {
+            let k = ShuttleVersionedKey::new(7, 10 * (seq + 1));
+            map.insert(k, seq).unwrap();
+            seq += 1;
+        }
+        // Add a few more keys so leaf 1 has at least 3 entries in group 7.
+        for _ in 0..6 {
+            let k = ShuttleVersionedKey::new(7, 10 * (seq + 1));
+            map.insert(k, seq).unwrap();
+            seq += 1;
+        }
+        let leaves = map.leaf_keys();
+        assert!(leaves.len() >= 2 && leaves[1].len() >= 3);
+        let sep = leaves[1][0];
+        let next = leaves[1][1];
+        let sep_seq = sep.seq();
+        let sep_val = sep_seq / 10 - 1;
+        let next_seq = next.seq();
+        let next_val = next_seq / 10 - 1;
+        let before_sep = ShuttleVersionedKey::new(7, sep_seq - 1);
+        thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(map.remove(&sep), Some(sep_val)));
+            scope.spawn(|| {
+                let found_before = map.first_copied(before_sep..);
+                assert!(
+                    found_before == Some((sep, sep_val)) || found_before == Some((next, next_val)),
+                    "{found_before:?} from {before_sep:?}"
+                );
+                let found_at = map.first_copied(sep..);
+                assert!(
+                    found_at == Some((sep, sep_val)) || found_at == Some((next, next_val)),
+                    "{found_at:?} from {sep:?}"
+                );
+                assert_eq!(map.first_copied(next..), Some((next, next_val)));
+            });
+        });
+        map.check_invariants(seq as usize + 1);
     });
 }
 
